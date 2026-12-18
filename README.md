@@ -38,7 +38,9 @@ cargo build --release --features verify
 ./target/release/3dsrecomp verify game.3ds ~/.local/share/3dsrecomp/<title id>.so
 ```
 
-The build takes a while, so don't worry. After that, Zakuro runs the game on the recompiled code on its own:
+The build takes a while, so don't worry. Building again is quicker: an object is kept while its C file, every header in the folder, the compiler's version and the flags are all the same as when it was built, and only the rest compile again. A `.built` file beside each source says what its object was built from. It's written once the object is done, so a build stopped halfway redoes whatever it hadn't finished.
+
+After that, Zakuro runs the game on the recompiled code on its own:
 
 ```
 zakuro game.3ds

@@ -168,7 +168,48 @@ pub fn compile(
     shared(compiler, &objects(compiler, dir, sources, progress, background)?, library)
 }
 
-/// compiles sources (names inside dir) each into an object next to it, stopping when progress says so
+/// what every object hangs on besides its own source: the compiler's version, its args and the headers in dir,
+/// so a change to any of them builds every object again
+fn stamp(compiler: &Compiler, args: &[&str], dir: &Path) -> u64 {
+    let version = compiler.command().arg("--version").output().map(|output| output.stdout).unwrap_or_default();
+    let mut headers: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "h"))
+        .collect();
+    headers.sort();
+    let mut hash = mix(FNV_START, &version);
+    for arg in args {
+        hash = mix(hash, arg.as_bytes());
+    }
+    for header in headers {
+        hash = mix(hash, header.file_name().unwrap_or_default().as_encoded_bytes());
+        hash = mix(hash, &std::fs::read(&header).unwrap_or_default());
+    }
+    hash
+}
+
+const FNV_START: u64 = 0xCBF2_9CE4_8422_2325;
+
+/// FNV-1a over bytes, their length first so two pieces can't run into each other
+fn mix(hash: u64, bytes: &[u8]) -> u64 {
+    (bytes.len() as u64).to_le_bytes().iter().chain(bytes).fold(hash, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
+}
+
+/// the file beside a source saying what its object was built from, written only once the object is
+fn built_from(source: &Path) -> PathBuf {
+    source.with_extension("built")
+}
+
+/// whether the object beside source was built from just what key sums up, so it can stay
+fn reusable(source: &Path, key: &str) -> bool {
+    source.with_extension("o").exists() && std::fs::read_to_string(built_from(source)).is_ok_and(|built| built == key)
+}
+
+/// compiles sources (names inside dir) each into an object next to it, stopping when progress says so;
+/// an object built from the same source, headers, compiler and args stays as it is
 /// a compiler starts once spare memory holds what it'll likely take, and one always runs
 /// so a low memory box builds slower instead of going oom
 pub fn objects(
@@ -194,6 +235,8 @@ pub fn objects(
     let done = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
+    let args: Vec<&str> = FLAGS.iter().chain(if gcc { GCC_FLAGS } else { &[] }).chain(if cfg!(windows) { &[][..] } else { UNIX_FLAGS }).copied().collect();
+    let stamp = stamp(compiler, &args, dir);
     std::thread::scope(|scope| {
         for _ in 0..jobs {
             scope.spawn(|| loop {
@@ -215,23 +258,20 @@ pub fn objects(
                 let Some(index) = index else { break };
                 let source = &sources[index];
                 let path = dir.join(source);
-                let mut command = compiler.command();
-                if background {
-                    lower(&mut command);
-                }
-                let status = command
-                    .args(FLAGS)
-                    .args(if gcc { GCC_FLAGS } else { &[] })
-                    .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
-                    .arg("-I")
-                    .arg(dir)
-                    .arg("-c")
-                    .arg(&path)
-                    .arg("-o")
-                    .arg(path.with_extension("o"))
-                    .status();
-                if !status.is_ok_and(|s| s.success()) {
-                    failures.lock().unwrap().push(source.clone());
+                let key = std::fs::read(&path).map(|bytes| format!("{:016x}", mix(stamp, &bytes))).ok();
+                if !key.as_ref().is_some_and(|key| reusable(&path, key)) {
+                    // gone b4 the compiler starts, so one stopped halfway leaves nothing that looks finished
+                    let _ = std::fs::remove_file(built_from(&path));
+                    let mut command = compiler.command();
+                    if background {
+                        lower(&mut command);
+                    }
+                    let status = command.args(&args).arg("-I").arg(dir).arg("-c").arg(&path).arg("-o").arg(path.with_extension("o")).status();
+                    match (status.is_ok_and(|s| s.success()), &key) {
+                        (true, Some(key)) => drop(std::fs::write(built_from(&path), key)),
+                        (true, None) => {}
+                        (false, _) => failures.lock().unwrap().push(source.clone()),
+                    }
                 }
                 if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
                     stopped.store(true, Ordering::Relaxed);
@@ -336,6 +376,32 @@ mod tests {
         let library = dir.join(if cfg!(windows) { "many.dll" } else { "libmany.so" });
         compile(&compiler, &dir, &sources, &library, &|_, _| true, false).unwrap();
         assert!(library.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_object_stays_only_while_what_it_was_built_from_does() {
+        let dir = std::env::temp_dir().join(format!("3dsrecomp reuse {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("code000.c");
+        std::fs::write(&source, "int f(void) { return 1; }\n").unwrap();
+        std::fs::write(dir.join("recomp.h"), "#define ONE 1\n").unwrap();
+        let compiler = Compiler::new("/nowhere/cc", &[]);
+        let key = |stamp: u64| format!("{:016x}", mix(stamp, &std::fs::read(&source).unwrap()));
+        let before = stamp(&compiler, FLAGS, &dir);
+        // a compiler stopped halfway leaves an object but no note of what it came from
+        std::fs::write(source.with_extension("o"), b"half").unwrap();
+        assert!(!reusable(&source, &key(before)));
+        std::fs::write(built_from(&source), key(before)).unwrap();
+        assert!(reusable(&source, &key(before)));
+        // a header, the args or the source changing each build it again
+        std::fs::write(dir.join("recomp.h"), "#define ONE 2\n").unwrap();
+        assert!(!reusable(&source, &key(stamp(&compiler, FLAGS, &dir))));
+        std::fs::write(dir.join("recomp.h"), "#define ONE 1\n").unwrap();
+        assert!(reusable(&source, &key(stamp(&compiler, FLAGS, &dir))));
+        assert!(!reusable(&source, &key(stamp(&compiler, &["-O1"], &dir))));
+        std::fs::write(&source, "int f(void) { return 2; }\n").unwrap();
+        assert!(!reusable(&source, &key(before)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
